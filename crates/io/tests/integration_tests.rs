@@ -221,6 +221,32 @@ async fn create_gcs_storage(bucket_env_var: &str) -> anyhow::Result<(StorageBack
     Ok((storage, config))
 }
 
+/// A Hugging Face Storage Bucket below the test prefix, or `None` when the test
+/// environment names no bucket.
+///
+/// A bucket is not a job-local service like MinIO or SeaweedFS, so the bucket and the token
+/// are optional: the Hugging Face tests below run when `LAKEKEEPER_TEST__HF_BUCKET`
+/// (`<namespace>/<name>`) and `LAKEKEEPER_TEST__HF_TOKEN` are set, and skip otherwise.
+#[cfg(feature = "storage-hf")]
+async fn create_hf_storage() -> anyhow::Result<Option<(StorageBackend, TestConfig)>> {
+    let Ok(bucket) = std::env::var("LAKEKEEPER_TEST__HF_BUCKET") else {
+        return Ok(None);
+    };
+    let token = std::env::var("LAKEKEEPER_TEST__HF_TOKEN")
+        .map_err(|_| anyhow::anyhow!("LAKEKEEPER_TEST__HF_TOKEN not set"))?;
+
+    let storage = StorageBackend::Hf(lakekeeper_io::hf::HfStorage::new(
+        lakekeeper_io::hf::HfAuth::AccessToken { token },
+    ));
+    let base_path = format!(
+        "hf://buckets/{bucket}/lakekeeper-io-integration-tests/{}",
+        uuid::Uuid::new_v4()
+    );
+    let config = TestConfig { base_path };
+
+    Ok(Some((storage, config)))
+}
+
 /// Macro to generate parameterized tests for all available storage backends.
 ///
 /// `except_adls:` leaves out ADLS, which creates the file when a writer opens it.
@@ -2729,6 +2755,11 @@ async fn test_write_outcome_identifies_the_object_impl(
             assert!(versions[0].is_latest());
             assert_unsupported_read(storage.list_soft_deleted(&dir, None).await.map(|_| ()));
         }
+        #[cfg(feature = "storage-hf")]
+        StorageBackend::Hf(_) => {
+            // A bucket reports no ETag for a write, so this test does not cover it.
+            unreachable!("Hugging Face storage is not part of `test_all_storages!`")
+        }
         #[cfg(feature = "storage-s3")]
         StorageBackend::S3(_) => {
             // S3 listings carry the ETag and no version.
@@ -3168,6 +3199,67 @@ fn test_dropped_writer_leaves_no_multipart_upload_s3() -> anyhow::Result<()> {
             );
             sleep(Duration::from_millis(50)).await;
         }
+        Ok(())
+    })
+}
+
+/// A Hugging Face Storage Bucket holds, lists and deletes objects, and its writer buffers
+/// the chunks until it closes. Runs only where `LAKEKEEPER_TEST__HF_BUCKET` is set.
+#[cfg(feature = "storage-hf")]
+#[test]
+fn test_hf_storage() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let Some((storage, config)) = create_hf_storage().await? else {
+            return Ok(());
+        };
+        let dir = config.test_dir_path("hf");
+        let path = format!("{dir}object.bin");
+
+        storage.write(&path, Bytes::from_static(b"hello")).await?;
+        assert_eq!(
+            storage.read_single(&path).await?,
+            Bytes::from_static(b"hello")
+        );
+        assert_eq!(
+            storage.read_range(&path, 1..4).await?,
+            Bytes::from_static(b"ell")
+        );
+        let metadata = storage.metadata(&path).await?;
+        assert_eq!(metadata.size(), Some(5));
+        assert_eq!(metadata.location().as_str(), path);
+        assert!(storage.exists(&path).await?);
+
+        let listed: Vec<_> = storage
+            .list(&dir, None)
+            .await?
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].location().as_str(), path);
+        assert_eq!(listed[0].size(), Some(5));
+
+        let mut writer = storage.writer(&path).await?;
+        writer.write(Bytes::from_static(b"chunk1")).await?;
+        writer.write(Bytes::from_static(b"chunk2")).await?;
+        writer.close().await?;
+        assert_eq!(
+            storage.read_single(&path).await?,
+            Bytes::from_static(b"chunk1chunk2")
+        );
+
+        let other = format!("{dir}other.bin");
+        storage.write(&other, Bytes::from_static(b"other")).await?;
+        storage.delete_batch(&[other.clone(), path.clone()]).await?;
+        assert!(!storage.exists(&path).await?);
+        assert!(!storage.exists(&other).await?);
+        // Deleting an object that is already gone succeeds.
+        storage.delete(&path).await?;
+
         Ok(())
     })
 }
